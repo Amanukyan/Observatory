@@ -175,7 +175,8 @@ final class Sandbox {
         let c = try #require(Git.checkout(containing: s.path + "/root/wt")), shallow = await Git.inspect(c)
         #expect(!shallow.hasUnsavedWork && shallow.ignored == [file.split(separator: "/")[0] + "/"], "it is named even before the deep look")
         var i = s.item("root/wt", safety: .review); i.method = .removeWorktree(c)
-        #expect(await s.engine.perform(i).outcome == (keeps ? .skipped : .removed))
+        let e = await s.engine.perform(i)
+        #expect(e.outcome == (keeps ? .skipped : .removed), "\(e.note ?? "")")
         #expect(s.exists("root/wt/" + file) == keeps)
     }
 }
@@ -237,5 +238,28 @@ final class Sandbox {
     @Test func credentialsAreMaskedInCommands() {
         #expect(!Redactor.mask("serve --token=abc123 --port 80").contains("abc123"))
         #expect(Redactor.mask("serve --token=abc123 --port 80").contains("--port 80"))
+    }
+}
+
+@Suite struct RunningTools {
+    @Test func bothOutputsAreReadInFull() throws {
+        let r = try Shell.runSync("/bin/sh", ["-c", "head -c 300000 /dev/zero | tr '\\0' a; head -c 300000 /dev/zero | tr '\\0' b >&2; exit 3"])
+        #expect(r.status == 3 && r.stdout.count == 300_000 && r.stderr.count == 300_000)
+    }
+    @Test func aHelperLeftBehindDoesNotHoldItUp() throws {
+        let from = Date(), r = try Shell.runSync("/bin/sh", ["-c", "sleep 20 & echo done"])
+        #expect(r.stdout == "done\n" && -from.timeIntervalSinceNow < 15)
+    }
+    @Test func aToolThatHangsIsGivenUp() {
+        #expect(throws: ShellError.self) { try Shell.runSync("/bin/sleep", ["20"], timeout: 0.5) }
+    }
+    /// More callers than the machine has cores, all waiting at once. They write and exit just as the reader's quarter-second wait ends, leaving a helper with the pipe.
+    @Test func manyAtOnceLoseNothing() async throws {
+        try await withThrowingTaskGroup(of: String.self) { g in
+            for i in 0..<60 { g.addTask { try Shell.runSync("/bin/sh", ["-c", "sleep 0.\(230 + i % 30); sleep 3 & echo \(i)"]).stdout } }
+            var seen: Set<String> = []
+            for try await s in g { seen.insert(s) }
+            #expect(seen == Set((0..<60).map { "\($0)\n" }))
+        }
     }
 }
